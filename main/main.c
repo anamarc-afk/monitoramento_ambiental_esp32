@@ -10,11 +10,11 @@
 
 #include "esp_log.h"
 #include "esp_err.h"
-// #include "nvs_flash.h"
-// #include "esp_netif.h"
-// #include "esp_event.h"
-// #include "esp_wifi.h"
-// #include "mqtt_client.h"
+#include "nvs_flash.h"
+#include "esp_netif.h"
+#include "esp_event.h"
+#include "esp_wifi.h"
+#include "mqtt_client.h"
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -28,12 +28,14 @@
 #define HUMID_LIMIT_PERCENT 80.0f
 #define LDR_DARK_LIMIT 1200
 #define LDR_BRIGHT_LIMIT 3000
+#define SIMULATE_PIR 1
 
 // ===== WIFI / MQTT DESATIVADOS POR ENQUANTO =====
-// #define WIFI_SSID             "SEU_WIFI"
-// #define WIFI_PASS             "SUA_SENHA"
-// #define MQTT_BROKER_URI       "mqtt://broker.hivemq.com"
-// #define MQTT_TOPIC            "/ana/estacao_ambiental"
+#define WIFI_SSID "Label Aulas"
+#define WIFI_PASS ""
+// #define MQTT_BROKER_URI "47945a6845494cc88dc93bea95e98a95.s1.eu.hivemq.cloud"
+#define MQTT_BROKER_URI "test.mosquitto.org"
+#define MQTT_TOPIC "esp32/BancadaG/ProjetoFinal"
 
 #define DHT11_PIN GPIO_NUM_4
 #define PIR_PIN GPIO_NUM_18
@@ -45,9 +47,9 @@
 #define LDR_ADC_UNIT ADC_UNIT_1
 #define LDR_ADC_CHANNEL ADC_CHANNEL_6
 
-// ===== EVENTOS DE WIFI/MQTT DESATIVADOS =====
-// #define WIFI_CONNECTED_BIT    BIT0
-// #define MQTT_CONNECTED_BIT    BIT1
+//===== EVENTOS DE WIFI/MQTT =====
+#define WIFI_CONNECTED_BIT BIT0
+#define MQTT_CONNECTED_BIT BIT1
 #define DATA_READY_BIT BIT2
 #define ALARM_BIT BIT3
 
@@ -76,8 +78,7 @@ static SemaphoreHandle_t g_env_mutex = NULL;
 static EventGroupHandle_t g_event_group = NULL;
 
 // ===== MQTT DESATIVADO =====
-// static esp_mqtt_client_handle_t g_mqtt_client = NULL;
-
+static esp_mqtt_client_handle_t g_mqtt_client = NULL;
 static adc_oneshot_unit_handle_t g_adc_handle = NULL;
 
 // =====================================================
@@ -208,24 +209,96 @@ static int ldr_read(void)
 }
 
 // =====================================================
-// WIFI / MQTT DESATIVADOS
+// WIFI / MQTT
 // =====================================================
-// static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
-// {
-// }
-//
-// static void mqtt_start(void)
-// {
-// }
-//
-// static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
-// {
-// }
-//
-// static void wifi_init(void)
-// {
-// }
 
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)handler_args;
+    (void)base;
+    (void)event_data;
+
+    ESP_LOGI(TAG, "MQTT event_id=%ld", (long)event_id);
+
+    switch (event_id)
+    {
+    case MQTT_EVENT_CONNECTED:
+        ESP_LOGI(TAG, "MQTT conectado");
+        xEventGroupSetBits(g_event_group, MQTT_CONNECTED_BIT);
+        break;
+
+    case MQTT_EVENT_DISCONNECTED:
+        ESP_LOGW(TAG, "MQTT desconectado");
+        xEventGroupClearBits(g_event_group, MQTT_CONNECTED_BIT);
+        break;
+
+    default:
+        break;
+    }
+}
+static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+{
+    (void)arg;
+
+    ESP_LOGI(TAG, "WIFI/IP event_base=%s event_id=%ld", event_base, (long)event_id);
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
+    {
+        ESP_LOGI(TAG, "Wi-Fi iniciado, tentando conectar...");
+        esp_wifi_connect();
+    }
+    else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
+    {
+        ESP_LOGW(TAG, "Wi-Fi desconectado, reconectando...");
+        xEventGroupClearBits(g_event_group, WIFI_CONNECTED_BIT);
+        esp_wifi_connect();
+    }
+    else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
+    {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "Wi-Fi conectado, IP obtido: " IPSTR, IP2STR(&event->ip_info.ip));
+        xEventGroupSetBits(g_event_group, WIFI_CONNECTED_BIT);
+    }
+}
+
+static void mqtt_start(void)
+{
+    esp_mqtt_client_config_t mqtt_cfg = {
+        .broker.address.hostname = MQTT_BROKER_URI,
+        .broker.address.port = 1883,
+        .broker.address.transport = MQTT_TRANSPORT_OVER_TCP,
+    };
+
+    g_mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
+    ESP_ERROR_CHECK(esp_mqtt_client_register_event(g_mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_mqtt_client_start(g_mqtt_client));
+}
+
+static void wifi_init(void)
+{
+    ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
+
+    wifi_config_t wifi_config = {0};
+    strncpy((char *)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, WIFI_PASS, sizeof(wifi_config.sta.password) - 1);
+
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.pmf_cfg.required = false;
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+}
 // =====================================================
 // LÓGICA DE ESTADO
 // =====================================================
@@ -383,31 +456,74 @@ static void task_alarm(void *pvParameters)
         {
             if (strcmp(local.system_state, "CRITICO") == 0)
             {
-                rgb_set(255, 0, 0);
+                rgb_set(0, 255, 255);
                 buzzer_beep(250);
                 vTaskDelay(pdMS_TO_TICKS(250));
             }
             else if (strcmp(local.system_state, "ALERTA") == 0)
             {
-                rgb_set(255, 120, 0);
+                rgb_set(0, 120, 255);
                 buzzer_beep(80);
                 vTaskDelay(pdMS_TO_TICKS(400));
             }
         }
         else
         {
-            rgb_set(0, 255, 0);
+            rgb_set(255, 0, 255);
             vTaskDelay(pdMS_TO_TICKS(300));
         }
     }
 }
 
 // =====================================================
-// TASK MQTT DESATIVADA
-// =====================================================
-// static void task_mqtt_publish(void *pvParameters)
-// {
-// }
+// TASK MQTT
+// =================I====================================
+static void task_mqtt_publish(void *pvParameters)
+{
+    char payload[256];
+    env_data_t local;
+
+    while (1)
+    {
+        EventBits_t bits = xEventGroupGetBits(g_event_group);
+
+        if ((bits & WIFI_CONNECTED_BIT) && (bits & MQTT_CONNECTED_BIT))
+        {
+            xSemaphoreTake(g_env_mutex, portMAX_DELAY);
+            local = g_env;
+            xSemaphoreGive(g_env_mutex);
+
+            snprintf(payload, sizeof(payload),
+                     "{\"temperatura\":%.1f,"
+                     "\"umidade\":%.1f,"
+                     "\"luminosidade\":%d,"
+                     "\"luz\":\"%s\","
+                     "\"presenca\":%s,"
+                     "\"estado\":\"%s\"}",
+                     local.temp_avg,
+                     local.humid_avg,
+                     local.ldr_raw,
+                     local.light_state,
+                     local.presence_raw ? "true" : "false",
+                     local.system_state);
+
+            int msg_id = esp_mqtt_client_publish(g_mqtt_client,
+                                                 MQTT_TOPIC,
+                                                 payload,
+                                                 0,
+                                                 1,
+                                                 0);
+
+            ESP_LOGI(TAG, "MQTT publicado, msg_id=%d, payload=%s", msg_id, payload);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "MQTT nao conectado ou Wi-Fi indisponivel");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
 
 void app_main(void)
 {
@@ -427,14 +543,14 @@ void app_main(void)
 
     rgb_set(0, 0, 255); // boot
 
-    // ===== WIFI / MQTT DESATIVADOS =====
-    // wifi_init();
-    // mqtt_start();
+    // ===== WIFI / MQTT =====
+    wifi_init();
+    mqtt_start();
 
     xTaskCreate(task_sensors, "task_sensors", 4096, NULL, 5, NULL);
     xTaskCreate(task_display, "task_display", 4096, NULL, 3, NULL);
     xTaskCreate(task_alarm, "task_alarm", 3072, NULL, 3, NULL);
 
     // ===== TASK MQTT DESATIVADA =====
-    // xTaskCreate(task_mqtt_publish, "task_mqtt_publish", 4096, NULL, 3, NULL);
+    xTaskCreate(task_mqtt_publish, "task_mqtt_publish", 4096, NULL, 3, NULL);
 }

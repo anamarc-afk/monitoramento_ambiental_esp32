@@ -19,5 +19,5 @@
     "--compile-commands-dir=c:\\Users\\anama\\OneDrive\\Documentos\\Faculdade\\Software Embarcado\\projetofinal\\build"
   ],
   "idf.flashType": "UART",
-  "idf.portWin": "COM4"
+  "idf.portWin": "COM10"
 }
