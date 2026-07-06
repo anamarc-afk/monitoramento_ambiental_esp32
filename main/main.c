@@ -21,8 +21,19 @@
 #include "esp_adc/adc_oneshot.h"
 
 #include "dht11.h"
-
+#include <ssd1306.h>
 #define TAG "ENV_STATION"
+
+#include "driver/i2c_master.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_vendor.h"
+
+#define OLED_SDA_PIN GPIO_NUM_21
+#define OLED_SCL_PIN GPIO_NUM_22
+#define OLED_I2C_ADDR 0x3C
+#define I2C_BUS_PORT 0
+#define OLED_PIXEL_CLOCK_HZ (400 * 1000)
 
 #define TEMP_LIMIT_C 30.0f
 #define HUMID_LIMIT_PERCENT 80.0f
@@ -30,10 +41,14 @@
 #define LDR_BRIGHT_LIMIT 3000
 #define SIMULATE_PIR 1
 
+#define OLED_SDA_PIN GPIO_NUM_21
+#define OLED_SCL_PIN GPIO_NUM_22
+#define OLED_RST_PIN GPIO_NUM_NC // ou um GPIO real, se o módulo tiver RST separado
+#define OLED_I2C_ADDR 0x3C
+
 // ===== WIFI / MQTT DESATIVADOS POR ENQUANTO =====
 #define WIFI_SSID "Label Aulas"
 #define WIFI_PASS ""
-// #define MQTT_BROKER_URI "47945a6845494cc88dc93bea95e98a95.s1.eu.hivemq.cloud"
 #define MQTT_BROKER_URI "test.mosquitto.org"
 #define MQTT_TOPIC "esp32/BancadaG/ProjetoFinal"
 
@@ -82,23 +97,54 @@ static esp_mqtt_client_handle_t g_mqtt_client = NULL;
 static adc_oneshot_unit_handle_t g_adc_handle = NULL;
 
 // =====================================================
-// OLED - STUB
+// DISPLAY - STUB
+
+static esp_lcd_panel_handle_t g_oled_panel = NULL;
+static i2c_master_bus_handle_t g_i2c_bus = NULL;
+
+// =====================================================
+// OLED SSD1306 I2C 128x64
 // =====================================================
 static void oled_init_custom(void)
 {
-    ESP_LOGI(TAG, "OLED stub inicializado");
+    init_ssd1306();
+    ESP_LOGI(TAG, "OLED SSD1306 inicializado");
 }
 
 static void oled_clear_custom(void)
 {
+    // Como a lib não expõe o handle global no header,
+    // a forma mais simples é sobrescrever a tela com espaços.
+    ssd1306_print_str(0, 0, "                ", false);
+    ssd1306_print_str(0, 16, "                ", false);
+    ssd1306_print_str(0, 32, "                ", false);
+    ssd1306_print_str(0, 48, "                ", false);
+    ssd1306_display();
+    ESP_ERROR_CHECK(ssd1306_clear());
 }
 
 static void oled_print_4lines(const char *l1, const char *l2, const char *l3, const char *l4)
 {
-    ESP_LOGI("OLED", "%s", l1);
-    ESP_LOGI("OLED", "%s", l2);
-    ESP_LOGI("OLED", "%s", l3);
-    ESP_LOGI("OLED", "%s", l4);
+    char line1[17], line2[17], line3[17], line4[17];
+
+    snprintf(line1, sizeof(line1), "%-16.16s", l1);
+    snprintf(line2, sizeof(line2), "%-16.16s", l2);
+    snprintf(line3, sizeof(line3), "%-16.16s", l3);
+    snprintf(line4, sizeof(line4), "%-16.16s", l4);
+
+    oled_clear_custom();
+
+    ssd1306_print_str(0, 0, line1, false);
+    ssd1306_print_str(0, 16, line2, false);
+    ssd1306_print_str(0, 32, line3, false);
+    ssd1306_print_str(0, 48, line4, false);
+
+    ssd1306_display();
+
+    ESP_LOGI("OLED", "%s", line1);
+    ESP_LOGI("OLED", "%s", line2);
+    ESP_LOGI("OLED", "%s", line3);
+    ESP_LOGI("OLED", "%s", line4);
 }
 
 // =====================================================
@@ -428,11 +474,10 @@ static void task_display(void *pvParameters)
         xSemaphoreGive(g_env_mutex);
 
         snprintf(l1, sizeof(l1), "T:%.1fC U:%.1f%%", local.temp_avg, local.humid_avg);
-        snprintf(l2, sizeof(l2), "Luz:%s (%d)", local.light_state, local.ldr_raw);
-        snprintf(l3, sizeof(l3), "Presenca:%s", local.presence_raw ? "SIM" : "NAO");
-        snprintf(l4, sizeof(l4), "Estado:%s", local.system_state);
+        snprintf(l2, sizeof(l2), "L:%s %d", local.light_state, local.ldr_raw);
+        snprintf(l3, sizeof(l3), "PIR:%s", local.presence_raw ? "S" : "N");
+        snprintf(l4, sizeof(l4), "ST:%s", local.system_state);
 
-        oled_clear_custom();
         oled_print_4lines(l1, l2, l3, l4);
     }
 }
@@ -462,7 +507,7 @@ static void task_alarm(void *pvParameters)
             }
             else if (strcmp(local.system_state, "ALERTA") == 0)
             {
-                rgb_set(0, 120, 255);
+                rgb_set(0, 70, 255);
                 buzzer_beep(80);
                 vTaskDelay(pdMS_TO_TICKS(400));
             }
@@ -535,11 +580,13 @@ void app_main(void)
 
     DHT11_init(DHT11_PIN);
 
+    oled_init_custom();
+    oled_clear_custom();
+
     pir_init();
     buzzer_init();
     rgb_init();
     ldr_adc_init();
-    oled_init_custom();
 
     rgb_set(0, 0, 255); // boot
 
@@ -551,6 +598,6 @@ void app_main(void)
     xTaskCreate(task_display, "task_display", 4096, NULL, 3, NULL);
     xTaskCreate(task_alarm, "task_alarm", 3072, NULL, 3, NULL);
 
-    // ===== TASK MQTT DESATIVADA =====
+    // ===== TASK MQTT =====
     xTaskCreate(task_mqtt_publish, "task_mqtt_publish", 4096, NULL, 3, NULL);
 }
